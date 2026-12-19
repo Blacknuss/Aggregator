@@ -1,0 +1,13 @@
+# Основные зависимости приложения
+aiogram>=3.20,<4
+# Extra [asyncio] обязателен для greenlet в SQLAlchemy 2.x
+SQLAlchemy[asyncio]>=2.0.30,<2.2
+asyncpg>=0.30
+python-dotenv>=1.0
+# База часовых поясов IANA для Windows (zoneinfo)
+tzdata>=2024.1
+
+# Зависимости для запуска офлайн-тестов
+pytest>=8
+pytest-asyncio>=0.24
+aiosqlite>=0.20

@@ -1,0 +1,42 @@
+# Переменные окружения и секреты
+.env
+.env.*
+!.env.example
+
+# Кэш и артефакты Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Виртуальные окружения
+.venv/
+venv/
+
+# Скачанные вложения и выгрузки
+data/media/
+data/exports/
+
+# Файлы сессий и дампы баз данных
+*.session
+*.session-journal
+*.sql
+*.dump
+*.backup
+*.sqlite
+*.sqlite3
+*.db
+
+# Тесты, покрытие, логи и временные файлы
+.pytest_cache/
+.coverage
+htmlcov/
+*.log
+*.tmp
+
+# Настройки IDE и системные файлы ОС
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store
+
+docs/
