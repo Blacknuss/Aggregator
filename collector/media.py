@@ -16,11 +16,32 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+import aiohttp
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
 
 from db.dto import AttachmentData, AttachmentRecord, DownloadStatus
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_MAX_ATTEMPTS = 3
+DEFAULT_RETRY_BACKOFF_SECONDS = 1.0
+_MAX_RETRY_AFTER_SECONDS = 10.0
+
+# Временные сетевые и серверные ошибки, при которых имеет смысл повторить загрузку.
+_TRANSIENT_ERRORS = (
+    TelegramNetworkError,
+    TelegramServerError,
+    TelegramRetryAfter,
+    aiohttp.ClientError,
+    asyncio.TimeoutError,
+    ConnectionError,
+)
 
 _DEFAULT_EXTENSIONS: dict[str, str] = {
     "photo": ".jpg",
@@ -77,8 +98,16 @@ def build_file_path(
     return media_dir / str(chat_id) / filename
 
 
+def _safe_unlink(path: Path) -> None:
+    """Удаляет частично записанный файл после неудачной попытки загрузки."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 class MediaDownloader:
-    """Загрузчик вложений Telegram через `Bot.download()`."""
+    """Загрузчик вложений Telegram через `Bot.download()` с ретраями при сбоях сети."""
 
     def __init__(
         self,
@@ -86,11 +115,26 @@ class MediaDownloader:
         media_dir: Path,
         enabled: bool = True,
         max_size_bytes: int = 20 * 1024 * 1024,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
     ) -> None:
         self._bot = bot
         self._media_dir = media_dir
         self._enabled = enabled
         self._max_size_bytes = max_size_bytes
+        self._max_attempts = max(1, int(max_attempts))
+        self._retry_backoff_seconds = max(0.0, float(retry_backoff_seconds))
+
+    def _compute_retry_delay(self, exc: Exception, attempt: int) -> float:
+        """Вычисляет паузу перед следующей попыткой (экспоненциальный backoff)."""
+        if self._retry_backoff_seconds <= 0:
+            return 0.0
+        if isinstance(exc, TelegramRetryAfter):
+            return min(
+                max(float(exc.retry_after), self._retry_backoff_seconds),
+                _MAX_RETRY_AFTER_SECONDS,
+            )
+        return self._retry_backoff_seconds * (2 ** (attempt - 1))
 
     async def download(
         self,
@@ -98,7 +142,7 @@ class MediaDownloader:
         chat_id: int,
         message_id: int,
     ) -> DownloadResult:
-        """Скачивает вложение на диск и возвращает статус операции."""
+        """Скачивает вложение на диск с ограниченными повторами при сетевых сбоях."""
         if not self._enabled:
             return DownloadResult(status=DownloadStatus.DISABLED)
 
@@ -120,49 +164,103 @@ class MediaDownloader:
             message_id=message_id,
             attachment=attachment,
         )
-        try:
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            await self._bot.download(attachment.file_id, destination=target_path)
-        except TelegramBadRequest as exc:
-            error_text = str(exc)
-            if "too big" in error_text.lower():
+
+        for attempt in range(1, self._max_attempts + 1):
+            try:
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                await self._bot.download(attachment.file_id, destination=target_path)
+            except TelegramBadRequest as exc:
+                _safe_unlink(target_path)
+                error_text = str(exc)
+                if "too big" in error_text.lower():
+                    logger.warning(
+                        "Файл превышает лимит Bot API getFile",
+                        extra={
+                            "chat_id": chat_id,
+                            "message_id": message_id,
+                            "file_type": attachment.file_type,
+                        },
+                    )
+                    return DownloadResult(
+                        status=DownloadStatus.TOO_LARGE,
+                        error=error_text,
+                    )
                 logger.warning(
-                    "Файл превышает лимит Bot API getFile",
+                    "Не удалось скачать вложение (BadRequest)",
                     extra={
                         "chat_id": chat_id,
                         "message_id": message_id,
                         "file_type": attachment.file_type,
+                        "error": error_text,
+                    },
+                )
+                return DownloadResult(status=DownloadStatus.FAILED, error=error_text)
+            except _TRANSIENT_ERRORS as exc:
+                _safe_unlink(target_path)
+                error_text = f"{type(exc).__name__}: {exc}"
+                if attempt < self._max_attempts:
+                    delay = self._compute_retry_delay(exc, attempt)
+                    logger.warning(
+                        "Временная сетевая ошибка при скачивании вложения, повторная попытка",
+                        extra={
+                            "chat_id": chat_id,
+                            "message_id": message_id,
+                            "file_type": attachment.file_type,
+                            "attempt": attempt,
+                            "max_attempts": self._max_attempts,
+                            "delay_seconds": delay,
+                            "error": error_text,
+                        },
+                    )
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    continue
+
+                logger.error(
+                    "Не удалось скачать вложение после исчерпания попыток",
+                    extra={
+                        "chat_id": chat_id,
+                        "message_id": message_id,
+                        "file_type": attachment.file_type,
+                        "attempts": self._max_attempts,
+                        "error": error_text,
                     },
                 )
                 return DownloadResult(
-                    status=DownloadStatus.TOO_LARGE,
-                    error=error_text,
+                    status=DownloadStatus.FAILED,
+                    error=f"После {self._max_attempts} попыток: {error_text}",
                 )
-            logger.warning(
-                "Не удалось скачать вложение (BadRequest)",
-                extra={
-                    "chat_id": chat_id,
-                    "message_id": message_id,
-                    "file_type": attachment.file_type,
-                    "error": error_text,
-                },
-            )
-            return DownloadResult(status=DownloadStatus.FAILED, error=error_text)
-        except (TelegramAPIError, OSError, asyncio.TimeoutError) as exc:
-            error_text = f"{type(exc).__name__}: {exc}"
-            logger.warning(
-                "Ошибка при скачивании вложения",
-                extra={
-                    "chat_id": chat_id,
-                    "message_id": message_id,
-                    "file_type": attachment.file_type,
-                    "error": error_text,
-                },
-            )
-            return DownloadResult(status=DownloadStatus.FAILED, error=error_text)
+            except (TelegramAPIError, OSError) as exc:
+                _safe_unlink(target_path)
+                error_text = f"{type(exc).__name__}: {exc}"
+                logger.warning(
+                    "Ошибка при скачивании вложения",
+                    extra={
+                        "chat_id": chat_id,
+                        "message_id": message_id,
+                        "file_type": attachment.file_type,
+                        "error": error_text,
+                    },
+                )
+                return DownloadResult(status=DownloadStatus.FAILED, error=error_text)
 
-        relative_path = target_path.relative_to(self._media_dir).as_posix()
+            if attempt > 1:
+                logger.info(
+                    "Вложение успешно скачано после повторной попытки",
+                    extra={
+                        "chat_id": chat_id,
+                        "message_id": message_id,
+                        "file_type": attachment.file_type,
+                        "attempt": attempt,
+                    },
+                )
+            relative_path = target_path.relative_to(self._media_dir).as_posix()
+            return DownloadResult(
+                status=DownloadStatus.DOWNLOADED,
+                local_path=relative_path,
+            )
+
         return DownloadResult(
-            status=DownloadStatus.DOWNLOADED,
-            local_path=relative_path,
+            status=DownloadStatus.FAILED,
+            error="Загрузка прервана без результата.",
         )

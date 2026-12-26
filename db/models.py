@@ -31,6 +31,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    true,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -161,6 +162,11 @@ class Attachment(Base):
         String(32), nullable=False, default=DownloadStatus.PENDING
     )
     download_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Актуально ли вложение для текущей версии сообщения (False — заменено при edit,
+    # запись сохраняется в БД ради истории без дублирования в выгрузках).
+    is_current: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=true()
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

@@ -33,13 +33,11 @@ class ConfigError(Exception):
 def load_env(env_file: str | Path | None = None) -> bool:
     """Загружает переменные окружения из `.env` файла.
 
-    Обёртка над `dotenv.load_dotenv()` (требование практики — единая функция
-    `load_env()` для загрузки секретов). Уже заданные в системе переменные
+    Обёртка над `dotenv.load_dotenv()`. Уже заданные в системе переменные
     окружения не перезаписываются (`override=False`).
 
     Args:
-        env_file: Явный путь к `.env` файлу. По умолчанию используется `.env`
-            в корне проекта.
+        env_file: Явный путь к `.env` файлу.
 
     Returns:
         `True`, если файл найден и прочитан, иначе `False`.
@@ -181,10 +179,8 @@ class Settings:
         """Читает и валидирует настройки из текущего `os.environ`.
 
         Args:
-            require_telegram: Если `True` (обычный запуск), обязательно наличие
-                `BOT_TOKEN` и хотя бы одного ID в `ADMIN_IDS`. При `False`
-                (например, для `python main.py --check-db`) эти поля допускаются
-                пустыми.
+            require_telegram: Если True, обязательно наличие
+                `BOT_TOKEN` и хотя бы одного ID в `ADMIN_IDS`. При `False` эти поля допускаются пустыми.
         """
         env = os.environ
 

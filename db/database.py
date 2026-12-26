@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import event, func, select, text
+from sqlalchemy import event, func, inspect, select, text
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
@@ -60,13 +60,30 @@ class Database:
             raise DatabaseConnectionError(f"{type(exc).__name__}: {exc}") from exc
 
     async def create_tables(self) -> None:
-        """Идемпотентно создаёт отсутствующие таблицы по метаданным моделей.
+        """Идемпотентно создаёт отсутствующие таблицы и проверяет доп. колонки схемы.
 
         Для учебного проекта миграции Alembic не используются — схема создаётся
         автоматически при старте приложения и при проверке `--check-db`.
         """
         async with self.engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
+            await connection.run_sync(self._ensure_schema_columns)
+
+    @staticmethod
+    def _ensure_schema_columns(sync_connection: Any) -> None:
+        """Добавляет новые колонки в уже существующие таблицы без потери данных."""
+        inspector = inspect(sync_connection)
+        if not inspector.has_table("attachments"):
+            return
+
+        column_names = {col["name"] for col in inspector.get_columns("attachments")}
+        if "is_current" not in column_names:
+            sync_connection.execute(
+                text(
+                    "ALTER TABLE attachments "
+                    "ADD COLUMN is_current BOOLEAN NOT NULL DEFAULT TRUE"
+                )
+            )
 
     async def table_counts(self) -> dict[str, int]:
         """Возвращает словарь `{имя_таблицы: количество_строк}` для всех таблиц проекта."""

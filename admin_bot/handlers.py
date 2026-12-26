@@ -19,7 +19,12 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, FSInputFile, Message, User as TgUser
 
 from admin_bot.access import AdminAccessMiddleware
-from admin_bot.exporter import build_csv_export, build_json_export, make_export_filename
+from admin_bot.exporter import (
+    build_csv_export,
+    build_json_export,
+    build_zip_export,
+    make_export_filename,
+)
 from admin_bot.keyboards import chats_keyboard, format_keyboard, period_keyboard
 from admin_bot.periods import Period, PeriodError, last_days, parse_period, parse_period_text
 from core.config import Settings
@@ -29,30 +34,35 @@ logger = logging.getLogger(__name__)
 
 # Ограничение облачного Telegram Bot API на отправку документов ботом.
 MAX_TELEGRAM_UPLOAD_BYTES = 50 * 1024 * 1024
+SUPPORTED_EXPORT_FORMATS = frozenset({"json", "csv", "zip"})
 
 _HELP_TEXT = (
     "Сборщик корпоративных переписок в Telegram — интерфейс администратора.\n\n"
     "Доступные команды:\n"
     "/chats — список подключённых чатов и количество сообщений\n"
     "/export — интерактивная выгрузка переписки (по кнопкам)\n"
-    "/export <chat_id|all> <от> <до> [json|csv] — быстрая выгрузка одной командой\n"
+    "/export <chat_id|all> <от> <до> [json|csv|zip] — быстрая выгрузка одной командой\n"
     "/history — последние 10 записей журнала обращений администраторов\n"
     "/cancel — отменить текущий сценарий выгрузки\n"
     "/help — показать эту справку\n\n"
+    "Форматы выгрузки:\n"
+    "• json — сообщения, реакции и метаданные вложений\n"
+    "• csv — таблица UTF-8 BOM для Excel\n"
+    "• zip — архив с JSON, CSV, актуальными файлами вложений и manifest.json\n\n"
     "Поддерживаемые форматы дат (без пробелов):\n"
     "• ГГГГ-ММ-ДД (например, 2026-12-19)\n"
     "• ДД.ММ.ГГГГ (например, 19.12.2026)\n"
     "• ГГГГ-ММ-ДДTЧЧ:ММ (например, 2026-12-19T14:30)\n\n"
     "Пример команды:\n"
-    "/export all 2026-12-01 2026-12-19 json"
+    "/export all 2026-12-01 2026-12-19 zip"
 )
 
 _EXPORT_USAGE_TEXT = (
     "Неверный формат команды /export.\n"
     "Использование:\n"
     "• /export — выбрать чат, период и формат кнопками\n"
-    "• /export <chat_id|all> <от> <до> [json|csv]\n\n"
-    "Пример: /export -1001234567890 2026-12-01 2026-12-19 csv"
+    "• /export <chat_id|all> <от> <до> [json|csv|zip]\n\n"
+    "Пример: /export -1001234567890 2026-12-01 2026-12-19 zip"
 )
 
 
@@ -91,10 +101,10 @@ async def perform_export(
     }
 
     try:
-        if fmt_norm not in {"json", "csv"}:
+        if fmt_norm not in SUPPORTED_EXPORT_FORMATS:
             await bot.send_message(
                 target_chat_id,
-                f"Неподдерживаемый формат '{fmt}'. Допустимые форматы: json, csv.",
+                f"Неподдерживаемый формат '{fmt}'. Допустимые форматы: json, csv, zip.",
             )
             return
 
@@ -140,6 +150,7 @@ async def perform_export(
             )
             return
 
+        extra_summary_lines: list[str] = []
         if fmt_norm == "json":
             payload = build_json_export(
                 messages=messages,
@@ -148,8 +159,26 @@ async def perform_export(
                 tz=settings.tz,
                 media_dir=settings.media_dir,
             )
-        else:
+        elif fmt_norm == "csv":
             payload = build_csv_export(messages=messages, tz=settings.tz)
+        else:
+            zip_result = build_zip_export(
+                messages=messages,
+                period=period,
+                chat_id=chat_id,
+                tz=settings.tz,
+                media_dir=settings.media_dir,
+            )
+            payload = zip_result.content
+            params["included_files"] = zip_result.included_files
+            params["missing_files"] = len(zip_result.missing_files)
+            params["skipped_files"] = len(zip_result.skipped_files)
+            extra_summary_lines.append(f"Файлов в архиве: {zip_result.included_files}")
+            issues_count = len(zip_result.missing_files) + len(zip_result.skipped_files)
+            if issues_count > 0:
+                extra_summary_lines.append(
+                    f"Пропущено/отсутствует файлов: {issues_count} (подробности в manifest.json)"
+                )
 
         filename = make_export_filename(chat_id=chat_id, period=period, fmt=fmt_norm)
         settings.export_dir.mkdir(parents=True, exist_ok=True)
@@ -158,13 +187,15 @@ async def perform_export(
         params["file"] = filename
 
         chat_label = str(chat_id) if chat_id is not None else "все чаты"
-        summary_text = (
-            f"Выгрузка готова.\n"
-            f"Чат: {chat_label}\n"
-            f"Период: {period.describe(settings.tz)}\n"
-            f"Сообщений: {len(messages)}\n"
-            f"Формат: {fmt_norm.upper()}"
-        )
+        summary_lines = [
+            "Выгрузка готова.",
+            f"Чат: {chat_label}",
+            f"Период: {period.describe(settings.tz)}",
+            f"Сообщений: {len(messages)}",
+            f"Формат: {fmt_norm.upper()}",
+            *extra_summary_lines,
+        ]
+        summary_text = "\n".join(summary_lines)
 
         if len(payload) <= MAX_TELEGRAM_UPLOAD_BYTES:
             await bot.send_document(
@@ -364,9 +395,9 @@ def create_admin_router(admin_ids: Collection[int]) -> Router:
                 )
                 return
 
-        if fmt_token not in {"json", "csv"}:
+        if fmt_token not in SUPPORTED_EXPORT_FORMATS:
             await message.answer(
-                f"Неверный формат '{fmt_token}'. Укажите json или csv.\n\n"
+                f"Неверный формат '{fmt_token}'. Укажите json, csv или zip.\n\n"
                 f"{_EXPORT_USAGE_TEXT}"
             )
             return

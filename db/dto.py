@@ -138,6 +138,7 @@ class AttachmentRecord:
     file_size: int | None
     download_status: str
     local_path: str | None
+    is_current: bool = True
 
 
 @dataclass(frozen=True)

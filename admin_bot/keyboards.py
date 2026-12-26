@@ -56,6 +56,9 @@ def format_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="JSON", callback_data="exp_fmt:json"),
                 InlineKeyboardButton(text="CSV (Excel)", callback_data="exp_fmt:csv"),
             ],
+            [
+                InlineKeyboardButton(text="ZIP (+ медиа)", callback_data="exp_fmt:zip"),
+            ],
             [InlineKeyboardButton(text="Отмена", callback_data="exp_cancel")],
         ]
     )

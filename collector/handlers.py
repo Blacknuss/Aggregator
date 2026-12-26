@@ -36,26 +36,38 @@ async def store_message(
     message: TgMessage,
     repo: Repository,
     downloader: MediaDownloader,
+    *,
+    is_edit: bool | None = None,
 ) -> int:
     """Сохраняет сообщение, его автора, чат и вложения в БД, затем скачивает файлы.
 
     Метаданные вложений записываются в БД ДО начала скачивания — если загрузка
     файла завершится ошибкой, запись о сообщении и вложении всё равно сохранится.
+    При редактировании сообщения (`is_edit=True` или наличие `edit_date`) прежние
+    вложения, отсутствующие в обновлённом сообщении, помечаются как неактуальные
+    (`is_current=False`) без удаления истории из БД.
     """
     await repo.upsert_chat(normalize_chat(message.chat))
     if message.from_user is not None:
         await repo.upsert_user(normalize_user(message.from_user))
 
     msg_data = normalize_message(message)
+    edited = msg_data.is_edited if is_edit is None else is_edit
+    if edited and not msg_data.is_edited:
+        msg_data.is_edited = True
+
     message_pk = await repo.save_message(msg_data)
 
     saved_attachments = []
-    if msg_data.attachments:
+    if msg_data.attachments or edited:
         saved_attachments = await repo.upsert_attachments(
             message_pk=message_pk,
             items=msg_data.attachments,
+            replace_existing=edited,
         )
         for attachment in saved_attachments:
+            if not attachment.is_current:
+                continue
             if attachment.download_status == DownloadStatus.DOWNLOADED:
                 continue
             result = await downloader.download(
@@ -76,6 +88,7 @@ async def store_message(
             "chat_id": msg_data.chat_id,
             "message_id": msg_data.message_id,
             "content_type": msg_data.content_type,
+            "is_edited": edited,
             "attachments": len(saved_attachments),
         },
     )
@@ -173,7 +186,7 @@ def create_collector_router() -> Router:
         repo: Repository,
         downloader: MediaDownloader,
     ) -> None:
-        await store_message(message, repo, downloader)
+        await store_message(message, repo, downloader, is_edit=True)
 
     @router.channel_post()
     async def on_channel_post(
@@ -189,7 +202,7 @@ def create_collector_router() -> Router:
         repo: Repository,
         downloader: MediaDownloader,
     ) -> None:
-        await store_message(message, repo, downloader)
+        await store_message(message, repo, downloader, is_edit=True)
 
     @router.message_reaction()
     async def on_message_reaction(

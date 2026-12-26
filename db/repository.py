@@ -162,9 +162,38 @@ class Repository:
         self,
         message_pk: int,
         items: list[AttachmentData],
+        *,
+        replace_existing: bool = False,
     ) -> list[AttachmentRecord]:
-        """Сохраняет метаданные вложений сообщения без дублирования по `file_unique_id`."""
+        """Сохраняет метаданные вложений сообщения без дублирования по `file_unique_id`.
+
+        При `replace_existing=True` (редактирование сообщения) прежние вложения,
+        отсутствующие в новом списке `items`, помечаются как неактуальные
+        (`is_current=False`) без удаления записей из БД.
+
+        Returns:
+            Список актуальных (`is_current=True`) вложений сообщения.
+        """
         async with self._session_factory() as session, session.begin():
+            if replace_existing:
+                current_unique_ids = [item.file_unique_id for item in items]
+                stale_stmt = (
+                    update(Attachment)
+                    .where(
+                        Attachment.message_pk == message_pk,
+                        Attachment.is_current.is_(True),
+                    )
+                    .values(
+                        is_current=False,
+                        updated_at=func.now(),
+                    )
+                )
+                if current_unique_ids:
+                    stale_stmt = stale_stmt.where(
+                        Attachment.file_unique_id.notin_(current_unique_ids)
+                    )
+                await session.execute(stale_stmt)
+
             for item in items:
                 stmt = (
                     self._insert(Attachment)
@@ -179,11 +208,20 @@ class Repository:
                         width=item.width,
                         height=item.height,
                         duration=item.duration,
+                        is_current=True,
                     )
                     .on_conflict_do_update(
                         index_elements=["message_pk", "file_unique_id"],
                         set_={
+                            "file_type": item.file_type,
                             "file_id": item.file_id,
+                            "file_name": item.file_name,
+                            "mime_type": item.mime_type,
+                            "file_size": item.file_size,
+                            "width": item.width,
+                            "height": item.height,
+                            "duration": item.duration,
+                            "is_current": True,
                             "updated_at": func.now(),
                         },
                     )
@@ -192,10 +230,30 @@ class Repository:
 
             rows_stmt = (
                 select(Attachment)
-                .where(Attachment.message_pk == message_pk)
+                .where(
+                    Attachment.message_pk == message_pk,
+                    Attachment.is_current.is_(True),
+                )
                 .order_by(Attachment.id.asc())
             )
             result = await session.execute(rows_stmt)
+            rows = result.scalars().all()
+            return [self._to_attachment_record(row) for row in rows]
+
+    async def get_message_attachments(
+        self,
+        message_pk: int,
+        *,
+        include_replaced: bool = False,
+    ) -> list[AttachmentRecord]:
+        """Возвращает вложения сообщения (по умолчанию только актуальные)."""
+        stmt = select(Attachment).where(Attachment.message_pk == message_pk)
+        if not include_replaced:
+            stmt = stmt.where(Attachment.is_current.is_(True))
+        stmt = stmt.order_by(Attachment.id.asc())
+
+        async with self._session_factory() as session:
+            result = await session.execute(stmt)
             rows = result.scalars().all()
             return [self._to_attachment_record(row) for row in rows]
 
@@ -338,6 +396,8 @@ class Repository:
         start: datetime,
         end: datetime,
         chat_id: int | None = None,
+        *,
+        include_replaced_attachments: bool = False,
     ) -> list[ExportedMessage]:
         """Выбирает сообщения за полуинтервал `[start, end)` с вложениями и реакциями.
 
@@ -345,6 +405,8 @@ class Repository:
             start: Начало периода (включительно).
             end: Конец периода (исключительно).
             chat_id: Необязательный фильтр по конкретному чату.
+            include_replaced_attachments: Если `False` (по умолчанию), в выгрузку
+                попадают только актуальные вложения (`is_current=True`).
         """
         start_utc = ensure_utc(start)
         end_utc = ensure_utc(end)
@@ -422,7 +484,9 @@ class Repository:
                     text=message.text,
                     reply_to_message_id=message.reply_to_message_id,
                     attachments=[
-                        self._to_attachment_record(att) for att in message.attachments
+                        self._to_attachment_record(att)
+                        for att in message.attachments
+                        if include_replaced_attachments or att.is_current
                     ],
                     reactions=list(
                         reactions_by_msg.get((message.chat_id, message.message_id), [])
@@ -499,4 +563,5 @@ class Repository:
             file_size=row.file_size,
             download_status=row.download_status,
             local_path=row.local_path,
+            is_current=row.is_current,
         )
